@@ -2,9 +2,18 @@ import json
 import re
 import os
 from pathlib import Path
+from typing import Dict, List, Optional
 
 import cv2
 import pytesseract
+
+# Optional: RapidFuzz.
+try:
+    from rapidfuzz import process as _rf_process
+    from rapidfuzz import fuzz as _rf_fuzz
+except Exception:  # pragma: no cover
+    _rf_process = None
+    _rf_fuzz = None
 
 
 def _configure_tesseract():
@@ -99,12 +108,163 @@ def ocr_percent(img_bgr):
         return None
 
 
+def _norm_key(s: str) -> str:
+    # Normalize strings for matching (OCR noise tolerant).
+    s = (s or "").lower()
+    s = s.replace("’", "'").replace("`", "'")
+    s = re.sub(r"[^a-z0-9' ]+", " ", s)  # drop punctuation except apostrophes
+    s = re.sub(r"\s{2,}", " ", s).strip()
+    return s
+
+
+def _default_en_gb_path() -> Optional[str]:
+    """
+    Try to locate en_gb.json automatically:
+    1) TFT_EN_GB_JSON env var
+    2) ./en_gb.json (cwd)
+    3) project root (one level above package): <repo>/en_gb.json
+    """
+    env = os.environ.get("TFT_EN_GB_JSON", "").strip()
+    if env and Path(env).exists():
+        return env
+
+    cwd_candidate = Path.cwd() / "en_gb.json"
+    if cwd_candidate.exists():
+        return str(cwd_candidate)
+
+    pkg_root = Path(__file__).resolve().parents[1]
+    repo_candidate = pkg_root / "en_gb.json"
+    if repo_candidate.exists():
+        return str(repo_candidate)
+
+    return None
+
+
+def _load_set_champions(en_gb_path: str, set_id: str = "16") -> List[Dict]:
+    """
+    Load champions for a given set from CommunityDragon-style en_gb.json.
+
+    Returns a list of dicts:
+      { "name": <display>, "apiName": <stable id>, "cost": <int>, "key": <normalized> }
+
+    Notes:
+    - The 'sets' object contains set-specific pools. For Set 16 it's sets["16"]["champions"].
+    - We keep only champions whose apiName starts with "TFT16" (Set 16 content),
+      and that have a non-empty display name.
+    """
+    p = Path(en_gb_path)
+    if not p.exists():
+        return []
+
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+
+    sets = data.get("sets", {})
+    set_obj = sets.get(str(set_id), {})
+    champs = set_obj.get("champions", []) or []
+
+    out = []
+    for c in champs:
+        name = c.get("name")
+        api = c.get("apiName")
+        cost = c.get("cost")
+        if not name or not api:
+            continue
+
+        # Filter to Set 16 champion identifiers (avoids legacy props / other sets).
+        if str(api).startswith("TFT16"):
+            out.append(
+                {
+                    "name": name,
+                    "apiName": api,
+                    "cost": cost,
+                    "key": _norm_key(name),
+                }
+            )
+
+    # De-duplicate by apiName (some data dumps can contain repeats).
+    seen = set()
+    dedup = []
+    for c in out:
+        if c["apiName"] in seen:
+            continue
+        seen.add(c["apiName"])
+        dedup.append(c)
+    return dedup
+
+
+class _ChampNormalizer:
+    def __init__(self, champs: List[Dict], min_score: int = 82):
+        self.champs = champs
+        self.min_score = int(min_score)
+        self._keys = [c["key"] for c in champs]
+
+    def normalize(self, raw: Optional[str]) -> Optional[Dict]:
+        """
+        Return best match:
+          { "raw": raw, "name": <display>, "apiName": <id>, "score": <0-100> }
+        If no good match is found, returns {raw, name: raw, apiName: None, score: 0}.
+        """
+        if not raw:
+            return None
+
+        raw_clean = raw.replace("’", "'").replace("`", "'").strip()
+        raw_key = _norm_key(raw_clean)
+
+        # RapidFuzz path (preferred)
+        if _rf_process and _rf_fuzz:
+            match = _rf_process.extractOne(
+                raw_key, self._keys, scorer=_rf_fuzz.WRatio
+            )
+            if match:
+                score = match[1]
+                idx = match[2]
+                if score >= self.min_score:
+                    c = self.champs[idx]
+                    return {
+                        "raw": raw_clean,
+                        "name": c["name"],
+                        "apiName": c["apiName"],
+                        "score": int(score),
+                    }
+
+        # Fallback: stdlib difflib
+        import difflib
+
+        close = difflib.get_close_matches(raw_key, self._keys, n=1, cutoff=0.8)
+        if close:
+            best_key = close[0]
+            idx = self._keys.index(best_key)
+            c = self.champs[idx]
+            return {"raw": raw_clean, "name": c["name"], "apiName": c["apiName"], "score": 100}
+
+        return {"raw": raw_clean, "name": raw_clean, "apiName": None, "score": 0}
+
+
 class Vision:
-    def __init__(self, rois_path="config/rois.json"):
+    def __init__(
+        self,
+        rois_path: str = "config/rois.json",
+        en_gb_path: Optional[str] = None,
+        set_id: str = "16",
+        name_min_score: int = 82,
+    ):
         # Load ROI definitions once so reads are fast.
         with open(rois_path, "r", encoding="utf-8") as f:
             data = json.load(f)
         self.rois = data["rois"]
+
+        # Optional: load Set champions for OCR normalization.
+        if en_gb_path is None:
+            en_gb_path = _default_en_gb_path()
+
+        self._champ_normalizer: Optional[_ChampNormalizer] = None
+        if en_gb_path:
+            champs = _load_set_champions(en_gb_path, set_id=set_id)
+            if champs:
+                self._champ_normalizer = _ChampNormalizer(champs, min_score=name_min_score)
 
     def read_state(self, frame_bgr):
         # Slice each ROI and choose the right OCR method based on its key.
@@ -114,7 +274,17 @@ class Vision:
             roi = frame_bgr[y:y + h, x:x + w]
 
             if key.startswith("shop_name_"):
-                state[key] = ocr_text(roi)
+                raw = ocr_text(roi)
+                state[key] = raw
+
+                # Add normalized fields without breaking existing code paths.
+                if self._champ_normalizer and raw:
+                    norm = self._champ_normalizer.normalize(raw)
+                    if norm:
+                        state[f"{key}_norm"] = norm.get("name")
+                        state[f"{key}_api"] = norm.get("apiName")
+                        state[f"{key}_score"] = norm.get("score")
+
             elif key.endswith("_chance"):
                 state[key] = ocr_percent(roi)
             else:
