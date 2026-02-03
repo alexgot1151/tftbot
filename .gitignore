@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyd
+*.so
+*.egg-info/
+dist/
+build/
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# VS Code / VSCodium
+.vscode/
+*.code-workspace
+
+# OS junk
+.DS_Store
+Thumbs.db
+
+# Local runs / artifacts
+runs/
+*.log
+
+# Secrets
+config/riot_api_key.txt
+
+# Optional: OCR debug images
+runs/ocr_debug_*.png

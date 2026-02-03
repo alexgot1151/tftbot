@@ -1,0 +1,8 @@
+dxcam
+opencv-python
+numpy
+pytesseract
+pywin32
+pydirectinput
+riotwatcher
+requests
